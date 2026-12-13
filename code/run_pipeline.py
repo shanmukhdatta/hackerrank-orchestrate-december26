@@ -155,10 +155,13 @@ def _partial_reports(dataset, request_path, traces_dir, out):
     return len(completed)
 
 
-def _run(dataset, artifacts, state, jobs, log, report):
+def _run(dataset, artifacts, state, jobs, log, report, checkpoint_baseline):
     cache, output = state / "media_cache.json", SOLUTION.parent / "output.csv"
     base = [SOLUTION / "main.py", "--dataset-dir", dataset, "--media-cache", cache,
             "--jobs", jobs, "--progress"]
+    resume = ["--resume"]
+    if checkpoint_baseline:
+        resume.extend(("--checkpoint-baseline", checkpoint_baseline.resolve()))
     status, details = _generate("media priming", SOLUTION,
         [*base, "--prime-media", "--traces-dir", state / "media-prime-traces"], log)
     if details.get("stop_statuses") or status and not details:
@@ -169,7 +172,7 @@ def _run(dataset, artifacts, state, jobs, log, report):
     samples = dataset / "sample_marketing_requests.csv"
     sample_output, sample_traces = state / "samples.csv", state / "sample-traces"
     status, details = _generate("37 sample requests", SOLUTION,
-        [*base, "--input", samples, "--output", sample_output, "--traces-dir", sample_traces, "--resume"], log)
+        [*base, "--input", samples, "--output", sample_output, "--traces-dir", sample_traces, *resume], log)
     if status:
         count = _partial_reports(dataset, samples, sample_traces, artifacts / "sample_evaluation")
         _log(log, f"Preserved {count} validated sample checkpoints.")
@@ -181,7 +184,7 @@ def _run(dataset, artifacts, state, jobs, log, report):
 
     scored, traces = dataset / "marketing_requests.csv", artifacts / "traces"
     status, _ = _generate("500 scored requests", SOLUTION,
-        [*base, "--input", scored, "--output", output, "--traces-dir", traces, "--resume"], log)
+        [*base, "--input", scored, "--output", output, "--traces-dir", traces, *resume], log)
     if status:
         count = _partial_reports(dataset, scored, traces, artifacts / "evaluation")
         report.write_text(f"Complete CSV validation did not run. {count} of 500 scored checkpoints "
@@ -205,6 +208,8 @@ def main():
     parser.add_argument("--dataset-dir", required=True, type=Path)
     parser.add_argument("--artifacts-dir", required=True, type=Path)
     parser.add_argument("--state-dir", required=True, type=Path)
+    parser.add_argument("--checkpoint-baseline", type=Path,
+                        help="Reuse checkpoints from a known compatible prior source directory.")
     parser.add_argument("--jobs", type=int, default=6, choices=range(1, 9))
     args = parser.parse_args()
     dataset, artifacts, state = (p.resolve() for p in (args.dataset_dir, args.artifacts_dir, args.state_dir))
@@ -220,7 +225,7 @@ def main():
         report.write_text("OutputValidator has not yet validated a complete scored CSV for this invocation.\n",
                           encoding="utf-8")
         try:
-            code = _run(dataset, artifacts, state, args.jobs, log, report)
+            code = _run(dataset, artifacts, state, args.jobs, log, report, args.checkpoint_baseline)
         except (OSError, ValueError, AssertionError, zipfile.BadZipFile) as exc:
             _log(log, f"Pipeline failed: {exc}")
             return 1

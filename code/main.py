@@ -390,6 +390,8 @@ def main(argv=None, *, model=None, vision=None):
     parser.add_argument("--traces-dir", type=Path, default=_SOLUTION / "traces")
     parser.add_argument("--media-cache", type=Path, default=_SOLUTION / "media_cache.json")
     parser.add_argument("--resume", action="store_true", help="Reuse validated matching per-case traces.")
+    parser.add_argument("--checkpoint-baseline", type=Path,
+                        help="Trust checkpoints from a known compatible copy of the prior source directory.")
     parser.add_argument("--jobs", type=int, default=1, help="Run 1–8 independent cases or assets at once.")
     parser.add_argument("--progress", action="store_true", help="Log timestamped progress without model content.")
     parser.add_argument("--prime-media", action="store_true", help="Fill the cache for all media assets and exit.")
@@ -421,7 +423,7 @@ def _bounded(work, function, jobs, stop):
                                for _, item in zip(finished, items))
 
 
-def _checkpoint_id(root, source, model, vision):
+def _checkpoint_id(root, source, model, vision, source_dir=_SOLUTION):
     identity = hashlib.sha256()
     for adapter in (model, vision):
         provider = getattr(adapter, "provider", adapter)
@@ -430,19 +432,19 @@ def _checkpoint_id(root, source, model, vision):
     paths = [source, *sorted(root.glob("*.sqlite")),
              *sorted((root / "campaign_briefs").rglob("*.md")),
              *sorted(path for path in (root / "media").rglob("*") if path.is_file()),
-             *sorted(_SOLUTION.glob("*.py"))]
+             *sorted(source_dir.glob("*.py"))]
     for path in paths:
         identity.update(path.name.encode() + b"\0")
         identity.update(hashlib.sha256(path.read_bytes()).digest())
     return identity.hexdigest()
 
 
-def _restore(target, request, checkpoint):
-    if checkpoint is None:
+def _restore(target, request, checkpoints):
+    if not checkpoints:
         return None
     try:
         trace = json.loads(target.read_bytes(), parse_float=Decimal)
-        if (trace["checkpoint"] != checkpoint or trace["case_id"] != request.case_id or trace["error"]
+        if (trace["checkpoint"] not in checkpoints or trace["case_id"] != request.case_id or trace["error"]
                 or trace["request"] != json.loads(json_text(request), parse_float=Decimal)
                 or not isinstance(trace["trace"], list) or not trace["trace"]):
             return None
@@ -451,7 +453,13 @@ def _restore(target, request, checkpoint):
             return None
         if not OutputValidator().validate_csv(_csv([plan]), expected_case_ids={request.case_id}).valid:
             return None
-        return plan, _line(trace), tuple(ModelUsage(**row) for row in trace["usage"])
+        migrated = trace["checkpoint"] != checkpoints[0]
+        trace["checkpoint"] = checkpoints[0]
+        line = _line(trace)
+        usage = tuple(ModelUsage(**row) for row in trace["usage"])
+        if migrated:
+            _atomic_write(target, line)
+        return plan, line, usage
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
         return None
 
@@ -495,14 +503,18 @@ def _run(options, model, vision):
     cache = _read_cache(cache_path)
     agent = CampaignAgent(evidence=EvidenceStore(root), metrics=MetricCalculator(),
                           creative=CreativeInspector(root, vision=vision, cache=cache), model=model)
-    checkpoint = _checkpoint_id(root, source, model, vision) if options.resume else None
+    checkpoints = [_checkpoint_id(root, source, model, vision)] if options.resume else []
+    if options.checkpoint_baseline:
+        if not options.resume or not (options.checkpoint_baseline / "main.py").is_file():
+            raise ValueError("--checkpoint-baseline requires --resume and a prior source directory.")
+        checkpoints.append(_checkpoint_id(root, source, model, vision, options.checkpoint_baseline))
     results, pending, errors = {}, [], []
     resumed = 0
     for request in requests:
         target = trace_path / f"{request.case_id}.json"
         if target.resolve() == source or target.resolve().is_relative_to(root):
             raise ValueError("Per-case trace path would overwrite an input.")
-        restored = _restore(target, request, checkpoint)
+        restored = _restore(target, request, checkpoints)
         if restored is None:
             pending.append(request)
         else:
@@ -516,8 +528,8 @@ def _run(options, model, vision):
             request = run.request
             trace = {"case_id": request.case_id, "as_of": request.as_of, "request": request, "trace": run.trace,
                      "plan": run.plan, "usage": run.usage, "error": run.error}
-            if checkpoint is not None:
-                trace["checkpoint"] = checkpoint
+            if checkpoints:
+                trace["checkpoint"] = checkpoints[0]
             trace_line = _line(trace)
             _atomic_write(trace_path / f"{request.case_id}.json", trace_line)
             if run.cache_updates:

@@ -171,3 +171,33 @@ def test_checkpoint_recovers_only_successful_matching_cases(dataset, tmp_path):
     third = RecoveringAgent(None)
     assert main(args, model=third, vision=ScriptedVision()) == 0
     assert third.seen == {"case_01"}
+
+
+def test_new_creative_can_reference_observed_asset_without_clearance(dataset, sample_requests):
+    from agent import ToolCall, _CaseTools
+    from creative import CreativeInspector
+    from evaluation.main import _media_reference
+    from evidence import CaseRequest, EvidenceStore
+    from metrics import MetricCalculator
+
+    request = CaseRequest.from_row(sample_requests["case_32"])
+    evidence = EvidenceStore(dataset).load_case(request)
+    case = _CaseTools(evidence, MetricCalculator(), CreativeInspector(dataset, vision=ScriptedVision(), cache={}))
+    case.dispatch(ToolCall("brief", "brief", {}))
+    case.dispatch(ToolCall("performance", "performance", {}))
+    inspection = case.dispatch(ToolCall("inspect", "inspect_creative", {"ad_id": "ad_102", "cue": "cup framing"}))
+    case.dispatch(ToolCall("validate", "validate_decision", {"facts": []}))
+    asset, = inspection["assets"]
+    plan = case.dispatch(ToolCall("finish", "finish", {
+        "rationale": "Use the budget supported by revealed settled performance.",
+        "evidence_refs": [], "comparisons": [],
+        "creative_recommendations": [{"ad_variant_id": None, "element": "Framing",
+                                      "proposed_change": "Test one cup against two.",
+                                      "reference": asset.source_id}],
+    }))
+    citations = {entry["source_id"] for entry in plan.evidence_refs}
+    assert asset.source_id in citations
+    media = {"ad_102": [{"source_id": asset.source_id,
+                         "details": [{"description": asset.details[0].description, "timestamp_ms": None}]}]}
+    assert _media_reference(asset.source_id, None, media, evidence, citations)
+    assert not _media_reference(asset.source_id, "ad_101", media, evidence, citations)

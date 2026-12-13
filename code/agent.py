@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Optional, Protocol
 
-from creative import CreativeInspector, CreativeObservation, CreativeQuery, ModelUsage, clearance_view
+from creative import CreativeInspector, CreativeObservation, CreativeQuery, ModelUsage, clearance_view, matches_media_reference
 from evidence import CaseRequest, EvidenceStore
 from metrics import (BookingLine, BoundRule, DecisionFacts, FixedBooking, MetricCalculator,
                      OutcomeSeries, PoolRule, ProposedTestTerms, RouteRule, SharedCap, comparison_payload,
@@ -276,9 +276,10 @@ class _CaseTools:
             if not isinstance(recommendation, dict):
                 raise ValueError("Every creative recommendation must be an object.")
             reference = recommendation.get("reference")
-            if isinstance(reference, str):
-                self._cite_creative_reference(recommendation.get("ad_variant_id"), reference, cite)
+            matched = isinstance(reference, str) and self._cite_creative_reference(
+                recommendation.get("ad_variant_id"), reference, cite)
             if "reference" in recommendation and not (
+                matched or
                 recommendation.get("ad_variant_id") in cited or any(
                     recommendation.get("ad_variant_id") in self.inspections.get(source, ())
                     for source in cited
@@ -304,29 +305,21 @@ class _CaseTools:
         return plan, set()
 
     def _cite_creative_reference(self, ad_id, reference, cite):
-        stamps = [
-            int(minutes) * 60000 + int(seconds) * 1000 + int((fraction or "0").ljust(3, "0"))
-            for minutes, seconds, fraction in re.findall(r"\b(\d+):([0-5]\d)(?:\.(\d{1,3}))?", reference)
-        ]
+        matched = False
         for result in self.creative_results:
-            if result.ad_id != ad_id:
+            if ad_id is not None and result.ad_id != ad_id:
                 continue
             text = "\n".join((result.copy or "", result.cta or ""))
-            if reference.casefold() in text.casefold():
-                cite(ad_id, "Catalog copy or CTA supports the creative reference.")
+            if reference and reference.casefold() in text.casefold():
+                cite(result.ad_id, "Catalog copy or CTA supports the creative reference.")
+                matched = True
             for asset in result.observations:
-                if stamps:
-                    matched = any(detail.timestamp_ms is not None
-                                  and min(stamps) <= detail.timestamp_ms <= max(stamps)
-                                  for detail in asset.details)
-                else:
-                    matched = any(reference.casefold() in
-                                  f"{detail.description} {detail.on_screen_text}".casefold()
-                                  for detail in asset.details)
-                if matched:
+                if matches_media_reference(reference, asset.source_id, asset.details):
                     cite(asset.source_id, f"Inspected creative observation for {reference}.")
+                    matched = True
                     for segment_id in result.segment_ids:
                         cite(segment_id, "Served segment used to locate the cited creative detail.")
+        return matched
 
 
 def _metric_row(metric, request):

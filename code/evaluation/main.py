@@ -17,9 +17,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent import _source_text, json_text, parse_decision_facts
-from creative import clearance_view
+from creative import clearance_view, matches_media_reference
 from evidence import CaseEvidence, CaseRequest, EvidenceStore
-from main import _ChatProvider, _backend, _codex_provider, _rate
+from main import _ChatProvider, _backend, _codex_provider, _rate, _visual_detail
 from metrics import DecisionFacts, MetricCalculator, active_limits, comparison_payload, comparison_summary
 from schema import CampaignPlan, OutputValidator
 
@@ -363,6 +363,12 @@ class EvidenceRubric:
                 ad = by_ad.get(ad_id)
                 copy = (ad.ad_copy or "") + "\n" + (ad.cta or "") if ad else ""
                 copy_supported = ad_id in citations and reference_text.casefold() in copy.casefold()
+                if ad_id is None:
+                    copy_supported = any(
+                        variant_id in citations and reference_text.casefold() in
+                        ((variant.ad_copy or "") + "\n" + (variant.cta or "")).casefold()
+                        for variant_id, variant in by_ad.items()
+                    )
                 if not copy_supported and not _media_reference(reference_text, ad_id, media, e, citations):
                     issues.append(f"Creative reference for {ad_id} lacks matching inspected or exact copy evidence.")
         known = {}
@@ -467,20 +473,25 @@ def _finding_matches_records(comparison, arms):
 
 
 def _media_reference(reference, ad_id, media, evidence, citations):
-    assets = media.get(ad_id, ())
+    asset_groups = media.items() if ad_id is None else ((ad_id, media.get(ad_id, ())),)
     stamps = [int(minutes) * 60000 + int(seconds) * 1000 + int((fraction or "0").ljust(3, "0"))
               for minutes, seconds, fraction in re.findall(r"\b(\d+):([0-5]\d)(?:\.(\d{1,3}))?", reference)]
-    if stamps:
-        deliveries = {row.delivery_id for row in (*evidence.deliveries, *evidence.reference_deliveries)
-                      if row.ad_id == ad_id}
-        windows = [(row.segment_start_ms, row.segment_end_ms) for row in evidence.video_segments
-                   if row.delivery_id in deliveries and row.source_id in citations]
-        if windows and not all(any(start <= stamp <= end for start, end in windows) for stamp in stamps):
-            return False
-        return any(min(stamps) <= detail["timestamp_ms"] <= max(stamps)
-                   for asset in assets for detail in asset["details"] if detail.get("timestamp_ms") is not None)
-    return any(reference.casefold() in (detail["description"] + " " + detail.get("on_screen_text", "")).casefold()
-               for asset in assets for detail in asset["details"])
+    for variant_id, assets in asset_groups:
+        if stamps:
+            deliveries = {row.delivery_id for row in (*evidence.deliveries, *evidence.reference_deliveries)
+                          if row.ad_id == variant_id}
+            windows = [(row.segment_start_ms, row.segment_end_ms) for row in evidence.video_segments
+                       if row.delivery_id in deliveries and row.source_id in citations]
+            if windows and not all(any(start <= stamp <= end for start, end in windows) for stamp in stamps):
+                continue
+        for asset in assets:
+            try:
+                details = tuple(_visual_detail(detail) for detail in asset["details"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if matches_media_reference(reference, asset["source_id"], details):
+                return True
+    return False
 
 
 def _compare_reference(plan, reference):

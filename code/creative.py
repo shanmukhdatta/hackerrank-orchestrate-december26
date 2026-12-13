@@ -220,6 +220,23 @@ class CreativeInspector:
             return observation, False, result.usage, (key, observation), key
 
 
+def matches_media_reference(reference, source_id, details):
+    """Match an observed asset by its cited ID, exact detail, or original timestamp."""
+    if not reference or not details:
+        return False
+    stamps = [int(minutes) * 60000 + int(seconds) * 1000 + int((fraction or "0").ljust(3, "0"))
+              for minutes, seconds, fraction in re.findall(
+                  r"\b(\d+):([0-5]\d)(?:\.(\d{1,3}))?", reference)]
+    if stamps:
+        if reference.startswith("media/") and reference.split(",", 1)[0] != source_id:
+            return False
+        return any(detail.timestamp_ms is not None and min(stamps) <= detail.timestamp_ms <= max(stamps)
+                   for detail in details)
+    return reference == source_id or any(
+        reference.casefold() in f"{detail.description} {detail.on_screen_text}".casefold() for detail in details
+    )
+
+
 def clearance_view(evidence, source_id, window, crop):
     if source_id.lower().endswith(".mp4") and window is None:
         return False
