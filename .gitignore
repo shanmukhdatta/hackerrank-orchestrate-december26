@@ -1,0 +1,43 @@
+# Local transcripts and generated submissions
+/log.txt
+/agent-trace/
+/submission-stage/
+/output.csv
+*.zip
+
+# Local dependencies, caches, and build artifacts
+.venv/
+venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+build/
+dist/
+*.egg-info/
+.DS_Store
+
+# Local credentials and private keys
+.env
+.env.*
+!.env.example
+!.env.template
+.envrc
+.aws/
+.ssh/
+.secrets/
+secrets/
+credentials/
+credentials.json
+secrets.json
+secrets.yml
+secrets.yaml
+auth.json
+*.pem
+*.key
+*.p12
+*.pfx
