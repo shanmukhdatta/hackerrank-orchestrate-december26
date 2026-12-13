@@ -41,3 +41,8 @@ auth.json
 *.key
 *.p12
 *.pfx
+
+# Generated campaign-agent cache and traces
+/code/media_cache.json
+/code/traces/
+*.traces.jsonl

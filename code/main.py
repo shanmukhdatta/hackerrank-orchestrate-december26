@@ -1,0 +1,409 @@
+"""Run the campaign agent from the checkout or an extracted solution directory."""
+
+import argparse
+import base64
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from dataclasses import asdict
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from agent import CampaignAgent, ModelTurn, ToolCall, json_text
+from creative import CreativeInspector, CreativeObservation, ModelUsage, VisionResult, VisualDetail
+from evidence import CaseRequest, EvidenceStore
+from metrics import MetricCalculator
+from prompts import TOOLS, VISION_PROMPT
+from schema import COLUMNS, OutputValidator
+
+_SOLUTION = Path(__file__).resolve().parent
+
+
+def _loopback(url):
+    return url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")
+
+
+class _ChatProvider:
+    """Chat Completions transport and per-attempt accounting."""
+
+    def __init__(self, kind, base_url, api_key, model, prices):
+        url = urlsplit(base_url)
+        if ((url.scheme != "https" and not _loopback(url)) or not url.hostname
+                or url.username or url.password or url.query or url.fragment):
+            raise ValueError("Use HTTPS or loopback HTTP for OPENAI_BASE_URL, without credentials or a query.")
+        self.kind, self.model = kind, model
+        self.local = _loopback(url)
+        self.ollama_native = self.local and url.path.rstrip("/") == "/api"
+        self.provider_name = "OpenAI" if url.hostname == "api.openai.com" else url.hostname
+        self.endpoint = base_url.rstrip("/") + ("/chat" if self.ollama_native else "/chat/completions")
+        self._key, self._prices = api_key, prices
+        self.identity = f"openai-compatible/{hashlib.sha256(self.endpoint.encode()).hexdigest()}/{model}"
+
+    def complete(self, messages, **options):
+        if self.ollama_native:
+            body = self._native_body(messages, options)
+        else:
+            body = {"model": self.model, "messages": messages, **options}
+        headers = {"Content-Type": "application/json"}
+        if self._key:
+            headers["Authorization"] = f"Bearer {self._key}"
+        request = Request(self.endpoint, data=json_text(body).encode(), method="POST", headers=headers)
+        usage = []
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=100) as response:
+                    payload = json.load(response)
+            except HTTPError as exc:
+                status = f"http_{exc.code}"
+                retry = exc.code in (408, 429, 500, 502, 503, 504)
+                exc.close()
+            except (URLError, TimeoutError):
+                status, retry = "transport_error", True
+            except (ValueError, UnicodeError):
+                status, retry = "invalid_response", False
+            else:
+                if not isinstance(payload, dict):
+                    payload = {}
+                if self.ollama_native:
+                    inputs, outputs = _token_count(payload, "prompt_eval_count"), _token_count(payload, "eval_count")
+                    message = self._native_reply(payload.get("message"))
+                else:
+                    stats = payload.get("usage") or {}
+                    inputs, outputs = _token_count(stats, "prompt_tokens"), _token_count(stats, "completion_tokens")
+                    choices = payload.get("choices")
+                    message = (choices[0].get("message")
+                               if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None)
+                model = payload.get("model")
+                model = model if isinstance(model, str) else self.model
+                cost = None
+                if inputs is not None and outputs is not None and None not in self._prices:
+                    cost = (inputs * self._prices[0] + outputs * self._prices[1]) / 1_000_000
+                status = "ok" if isinstance(message, dict) else "invalid_response"
+                usage.append(ModelUsage(self.kind, self.provider_name, model, inputs, outputs, cost, status))
+                return (message if status == "ok" else None), tuple(usage)
+            usage.append(ModelUsage(self.kind, self.provider_name, self.model, None, None, None, status))
+            if not retry or attempt == 2:
+                break
+            time.sleep(0.5 * 2 ** attempt)
+        return None, tuple(usage)
+
+    def _native_body(self, messages, options):
+        history, tools = [], {}
+        for message in messages:
+            content = message.get("content") or ""
+            row = {"role": message["role"], "content": content}
+            if isinstance(content, list):
+                row["content"] = "\n".join(item["text"] for item in content if item["type"] == "text")
+                row["images"] = [item["image_url"]["url"].split(",", 1)[1] for item in content
+                                 if item["type"] == "image_url"]
+            if message.get("tool_calls"):
+                calls = []
+                for call in message["tool_calls"]:
+                    function = call["function"]
+                    tools[call["id"]] = function["name"]
+                    calls.append({"function": {"name": function["name"], "arguments": json.loads(function["arguments"])}})
+                row["tool_calls"] = calls
+            if message["role"] == "tool":
+                row["tool_name"] = tools[message["tool_call_id"]]
+            history.append(row)
+        body = {"model": self.model, "messages": history, "stream": False, "think": False,
+                "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 2500}}
+        if options.get("tools"):
+            body["tools"] = options["tools"]
+        if options.get("response_format"):
+            body["format"] = "json"
+        return body
+
+    @staticmethod
+    def _native_reply(message):
+        if not isinstance(message, dict):
+            return None
+        reply = {"content": message.get("content")}
+        if message.get("tool_calls"):
+            try:
+                reply["tool_calls"] = [
+                    {"id": f"local-{index}-{time.monotonic_ns()}",
+                     "function": {"name": item["function"]["name"], "arguments": json_text(item["function"]["arguments"])}}
+                    for index, item in enumerate(message["tool_calls"])
+                ]
+            except (KeyError, TypeError, ValueError):
+                return None
+        return reply
+
+def _token_count(stats, key):
+    value = stats.get(key) if isinstance(stats, dict) else None
+    return value if type(value) is int and value >= 0 else None
+
+
+class _LanguageAdapter:
+    def __init__(self, provider):
+        self.provider = provider
+
+    def complete(self, turn):
+        options = {"tools": TOOLS, "parallel_tool_calls": False}
+        if self.provider.local:
+            options.update(temperature=0, reasoning_effort="none")
+        message, usage = self.provider.complete(turn.messages, **options)
+        if message is None:
+            return ModelTurn(usage=usage, error=f"Language model request failed ({usage[-1].status}).")
+        try:
+            calls = tuple(ToolCall(item["id"], item["function"]["name"],
+                                   json.loads(item["function"]["arguments"], parse_float=Decimal))
+                          for item in message.get("tool_calls") or ())
+        except (ValueError, KeyError, TypeError):
+            return ModelTurn(usage=usage)
+        if any(not isinstance(call.arguments, dict) for call in calls):
+            return ModelTurn(usage=usage)
+        return ModelTurn(calls, usage)
+
+
+class _VisionAdapter:
+    def __init__(self, provider):
+        self.provider = provider
+        self.identity = provider.identity
+
+    def inspect(self, request):
+        content = [{"type": "text", "text": f"Asset: {request.source_id}. Frames follow."}]
+        for frame in request.frames:
+            label = "Still image" if frame.timestamp_ms is None else f"timestamp_ms={frame.timestamp_ms}"
+            content.append({"type": "text", "text": label})
+            content.append({"type": "image_url", "image_url": {
+                "url": "data:image/jpeg;base64," + base64.b64encode(frame.image).decode("ascii"),
+            }})
+        messages = [{"role": "system", "content": VISION_PROMPT}, {"role": "user", "content": content}]
+        usage = []
+        for _ in range(2):
+            message, calls = self.provider.complete(messages, response_format={"type": "json_object"})
+            usage.extend(calls)
+            if message is None:
+                return VisionResult((), tuple(usage), "Vision model request failed.")
+            try:
+                rows = json.loads(message["content"])["details"]
+                if not isinstance(rows, list) or not rows:
+                    raise ValueError("Expected visual details.")
+                return VisionResult(tuple(_visual_detail(row) for row in rows), tuple(usage))
+            except (KeyError, TypeError, ValueError):
+                messages.append({"role": "user", "content": "Return the requested nonempty details array with valid timestamps."})
+        return VisionResult((), tuple(usage), "Vision model returned invalid observations.")
+
+
+def _visual_detail(row):
+    desc = row["description"]
+    text = row.get("on_screen_text", "")
+    timestamp = row["timestamp_ms"]
+    if (not isinstance(desc, str) or not desc.strip() or not isinstance(text, str)
+            or timestamp is not None and (type(timestamp) is not int or timestamp < 0)):
+        raise ValueError("Invalid visual detail.")
+    bounds = row.get("vertical_bounds_pct")
+    if bounds is not None:
+        if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+                or any(type(value) not in (int, float, Decimal) for value in bounds)
+                or not 0 <= bounds[0] <= bounds[1] <= 100):
+            raise ValueError("Invalid image bounds.")
+        bounds = tuple(bounds)
+    return VisualDetail(desc, text, timestamp, bounds)
+
+
+def _configured_model(kind):
+    base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    local = _loopback(urlsplit(base))
+    key = os.environ.get("OPENAI_API_KEY")
+    model_var = "OPENAI_MODEL" if kind == "LLM" else "OPENAI_VISION_MODEL"
+    model = os.environ.get(model_var)
+    if not model or not key and not local:
+        raise ValueError(f"Set OPENAI_API_KEY and {model_var} for a live {kind} run.")
+    rates = tuple(_rate(f"CAMPAIGN_{kind}_{direction}_USD_PER_MTOK") for direction in ("INPUT", "OUTPUT"))
+    provider = _ChatProvider(kind, base, key, model, rates)
+    return _LanguageAdapter(provider) if kind == "LLM" else _VisionAdapter(provider)
+
+
+def _rate(name):
+    value = os.getenv(name)
+    if value is None:
+        return None
+    try:
+        rate = Decimal(value)
+    except InvalidOperation:
+        raise ValueError(f"{name} must be a finite nonnegative number.") from None
+    if not rate.is_finite() or rate < 0:
+        raise ValueError(f"{name} must be a finite nonnegative number.")
+    return rate
+
+
+def _read_cache(path):
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+    if not isinstance(data, dict):
+        raise ValueError("Media cache must contain an object.")
+    return {key: CreativeObservation(tuple(_visual_detail(row) for row in value["details"]),
+                                     tuple(ModelUsage(**call) for call in value.get("usage", ())))
+            for key, value in data.items()}
+
+
+def _atomic_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            pending = Path(file.name)
+            file.write(data)
+        pending.replace(path)
+    finally:
+        if pending is not None and pending.exists():
+            pending.unlink()
+
+
+def _line(value):
+    return (json_text(value) + "\n").encode("utf-8")
+
+
+def _csv(plans):
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(COLUMNS)
+    for plan in plans:
+        writer.writerow((plan.case_id, json_text(plan.allocations), str(plan.unallocated_budget_usd),
+                         json_text(plan.decision_metrics), json_text(plan.creative_recommendations),
+                         json_text(plan.comparisons), json_text(plan.evidence_refs), plan.rationale))
+    return stream.getvalue().encode("utf-8")
+
+
+def _usage_summary(usage):
+    groups = {}
+    for item in usage:
+        key = item.kind, item.provider, item.model
+        counts = groups.setdefault(key, {"kind": item.kind, "provider": item.provider, "model": item.model,
+                                        "calls": 0, "input_tokens_recorded": 0, "output_tokens_recorded": 0,
+                                        "token_counts_unavailable": 0, "estimated_cost_usd_recorded": Decimal(0),
+                                        "costs_unavailable": 0})
+        counts["calls"] += 1
+        counts["input_tokens_recorded"] += item.input_tokens or 0
+        counts["output_tokens_recorded"] += item.output_tokens or 0
+        counts["token_counts_unavailable"] += item.input_tokens is None or item.output_tokens is None
+        counts["estimated_cost_usd_recorded"] += item.cost_usd or 0
+        counts["costs_unavailable"] += item.cost_usd is None
+    return list(groups.values())
+
+
+def main(argv=None, *, model=None, vision=None):
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Live runs use OPENAI_API_KEY, OPENAI_MODEL, and OPENAI_VISION_MODEL. "
+        "FFmpeg on PATH decodes MP4 assets. Supply optional per-model tariffs as "
+        "CAMPAIGN_{LLM,VLM}_{INPUT,OUTPUT}_USD_PER_MTOK."
+    ))
+    parser.add_argument("--dataset-dir", type=Path, default=Path("dataset"))
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--output", type=Path, default=Path("output.csv"))
+    parser.add_argument("--case-id", action="append", help="Restrict a development run to these IDs.")
+    parser.add_argument("--traces-dir", type=Path, default=_SOLUTION / "traces")
+    parser.add_argument("--media-cache", type=Path, default=_SOLUTION / "media_cache.json")
+    parser.add_argument("--prime-media", action="store_true", help="Fill the cache for all media assets and exit.")
+    options = parser.parse_args(argv)
+    try:
+        return _run(options, model, vision)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        print(f"Campaign run failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run(options, model, vision):
+    root = options.dataset_dir.resolve()
+    source = (options.input or root / "marketing_requests.csv").resolve()
+    output = options.output.resolve()
+    cache_path = options.media_cache.resolve()
+    trace_path = options.traces_dir.resolve()
+    bundle_path = output.with_name(output.stem + ".traces.jsonl")
+    targets = {output, cache_path, bundle_path}
+    if any(target.is_relative_to(root) for target in (*targets, trace_path)):
+        raise ValueError("Write output, cache, and traces outside the dataset directory.")
+    if source in targets or len(targets) != 3 or any(target.is_relative_to(trace_path) for target in targets):
+        raise ValueError("Use distinct input, output, cache, bundle, and per-case trace locations.")
+    if options.prime_media:
+        return _prime(root, cache_path, trace_path, vision or _configured_model("VLM"))
+    with source.open(encoding="utf-8", newline="") as file:
+        requests = tuple(CaseRequest.from_row(row) for row in csv.DictReader(file))
+    ids = {request.case_id for request in requests}
+    if len(requests) != len(ids) or any(not re.fullmatch(r"case_\d+", case_id) for case_id in ids):
+        raise ValueError("Input requires unique case IDs of the form case_<number>.")
+    if options.case_id:
+        wanted = set(options.case_id)
+        if wanted - ids:
+            raise ValueError("A requested case ID is absent from the input.")
+        requests = tuple(request for request in requests if request.case_id in wanted)
+    if not requests:
+        raise ValueError("Input has no cases.")
+    if model is None or vision is None:
+        if model is not None or vision is not None:
+            raise ValueError("Inject both model adapters together.")
+        model, vision = _configured_model("LLM"), _configured_model("VLM")
+
+    cache = _read_cache(cache_path)
+    agent = CampaignAgent(evidence=EvidenceStore(root), metrics=MetricCalculator(),
+                          creative=CreativeInspector(root, vision=vision, cache=cache), model=model)
+    plans, trace_lines, usage, errors = [], [], [], []
+    for request in requests:
+        run = agent.run(request)
+        trace = {"case_id": request.case_id, "as_of": request.as_of, "request": request, "trace": run.trace,
+                 "plan": run.plan, "usage": run.usage, "error": run.error}
+        target = trace_path / f"{request.case_id}.json"
+        if target.resolve() == source or target.resolve().is_relative_to(root):
+            raise ValueError("Per-case trace path would overwrite an input.")
+        trace_line = _line(trace)
+        _atomic_write(target, trace_line)
+        trace_lines.append(trace_line)
+        usage.extend(run.usage)
+        if run.cache_updates:
+            cache.update(run.cache_updates)
+            _atomic_write(cache_path, _line(cache))
+        if run.plan is None:
+            errors.append(request.case_id)
+        else:
+            plans.append(run.plan)
+    print(json_text({"cases_requested": len(requests), "valid_plans": len(plans), "usage": _usage_summary(usage)}))
+    if errors:
+        raise ValueError(f"No complete CSV produced. Review the traces for failed cases: {', '.join(errors)}.")
+    payload = _csv(plans)
+    validation = OutputValidator().validate_csv(payload, expected_case_ids={row.case_id for row in requests})
+    if not validation.valid:
+        raise ValueError(f"Output validation failed: {validation.issues}")
+    _atomic_write(bundle_path, b"".join(trace_lines))
+    _atomic_write(output, payload)
+    return 0
+
+
+def _prime(root, cache_path, trace_path, vision):
+    cache = _read_cache(cache_path)
+    inspector = CreativeInspector(root, vision=vision, cache=cache)
+    usage = []
+    trace = []
+    failures = hits = 0
+    for result in inspector.prime_assets():
+        usage.extend(result.usage)
+        failures += bool(result.error)
+        hits += result.cache_hit
+        trace.append(_line({"source_id": result.source_id, "cache_hit": result.cache_hit,
+                            "error": result.error, "usage": result.usage}))
+        if result.cache_update:
+            key, observation = result.cache_update
+            cache[key] = observation
+            _atomic_write(cache_path, _line(cache))
+        _atomic_write(trace_path / "media-prime.jsonl", b"".join(trace))
+    if not trace:
+        raise ValueError("No JPEG or MP4 assets found in the dataset media directory.")
+    print(json_text({"assets": len(trace), "cache_hits": hits,
+                     "failed_inspections": failures, "usage": _usage_summary(usage)}))
+    return int(failures > 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
