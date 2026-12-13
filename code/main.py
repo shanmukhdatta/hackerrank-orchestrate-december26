@@ -26,6 +26,8 @@ from prompts import TOOLS, VISION_PROMPT
 from schema import COLUMNS, OutputValidator
 
 _SOLUTION = Path(__file__).resolve().parent
+_GROQ_HOST = "api.groq.com"
+_GROQ_IMAGE_LIMIT = 3
 
 
 def _loopback(url):
@@ -42,6 +44,7 @@ class _ChatProvider:
             raise ValueError("Use HTTPS or loopback HTTP for OPENAI_BASE_URL, without credentials or a query.")
         self.kind, self.model = kind, model
         self.local = _loopback(url)
+        self.groq = url.scheme == "https" and url.hostname == _GROQ_HOST
         self.ollama_native = self.local and url.path.rstrip("/") == "/api"
         self.provider_name = "OpenAI" if url.hostname == "api.openai.com" else url.hostname
         self.endpoint = base_url.rstrip("/") + ("/chat" if self.ollama_native else "/chat/completions")
@@ -53,18 +56,36 @@ class _ChatProvider:
             body = self._native_body(messages, options)
         else:
             body = {"model": self.model, "messages": messages, **options}
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "User-Agent": "campaign-orchestrate/1.0"}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
         request = Request(self.endpoint, data=json_text(body).encode(), method="POST", headers=headers)
         usage = []
-        for attempt in range(3):
+        for attempt in range(6):
+            delay = min(30.0, 0.5 * 2 ** attempt)
             try:
-                with urlopen(request, timeout=100) as response:
+                with urlopen(request, timeout=180) as response:
                     payload = json.load(response)
             except HTTPError as exc:
                 status = f"http_{exc.code}"
                 retry = exc.code in (408, 429, 500, 502, 503, 504)
+                if self.groq and exc.code == 400:
+                    try:
+                        error = json.loads(exc.read()).get("error")
+                    except (ValueError, AttributeError):
+                        error = None
+                    if isinstance(error, dict) and error.get("code") == "tool_use_failed":
+                        status = "tool_use_failed"
+                if exc.code == 429:
+                    header = exc.headers.get("Retry-After", "")
+                    try:
+                        pause = float(header)
+                    except ValueError:
+                        pass
+                    else:
+                        retry = 0 <= pause <= 60
+                        if retry:
+                            delay = max(delay, pause)
                 exc.close()
             except (URLError, TimeoutError):
                 status, retry = "transport_error", True
@@ -91,9 +112,9 @@ class _ChatProvider:
                 usage.append(ModelUsage(self.kind, self.provider_name, model, inputs, outputs, cost, status))
                 return (message if status == "ok" else None), tuple(usage)
             usage.append(ModelUsage(self.kind, self.provider_name, self.model, None, None, None, status))
-            if not retry or attempt == 2:
+            if not retry or attempt == 5:
                 break
-            time.sleep(0.5 * 2 ** attempt)
+            time.sleep(delay)
         return None, tuple(usage)
 
     def _native_body(self, messages, options):
@@ -150,10 +171,18 @@ class _LanguageAdapter:
 
     def complete(self, turn):
         options = {"tools": TOOLS, "parallel_tool_calls": False}
+        if turn.available_tools:
+            options["tools"] = tuple(tool for tool in TOOLS if tool["function"]["name"] in turn.available_tools)
         if self.provider.local:
             options.update(temperature=0, reasoning_effort="none")
+        elif self.provider.groq and self.provider.model.startswith("openai/gpt-oss-"):
+            options["reasoning_effort"] = "low"
+            if len(options["tools"]) == 1:
+                options["tool_choice"] = {"type": "function", "function": {"name": turn.available_tools[0]}}
         message, usage = self.provider.complete(turn.messages, **options)
         if message is None:
+            if usage[-1].status == "tool_use_failed":
+                return ModelTurn(usage=usage)
             return ModelTurn(usage=usage, error=f"Language model request failed ({usage[-1].status}).")
         try:
             calls = tuple(ToolCall(item["id"], item["function"]["name"],
@@ -169,11 +198,27 @@ class _LanguageAdapter:
 class _VisionAdapter:
     def __init__(self, provider):
         self.provider = provider
-        self.identity = provider.identity
+        self.image_limit = _GROQ_IMAGE_LIMIT if provider.groq or getattr(provider, "ollama_native", False) else None
+        self.identity = (f"{provider.identity}/batches-{self.image_limit}"
+                         if self.image_limit else provider.identity)
 
     def inspect(self, request):
-        content = [{"type": "text", "text": f"Asset: {request.source_id}. Frames follow."}]
-        for frame in request.frames:
+        if not request.frames:
+            return VisionResult((), error="No images available for inspection.")
+        size = self.image_limit or len(request.frames)
+        details, usage = [], []
+        for start in range(0, len(request.frames), size):
+            batch = self._inspect_batch(request.source_id, request.frames[start:start + size])
+            usage.extend(batch.usage)
+            if batch.error:
+                return VisionResult((), tuple(usage), batch.error)
+            details.extend(batch.details)
+        return VisionResult(tuple(details), tuple(usage))
+
+    def _inspect_batch(self, source_id, frames):
+        content = [{"type": "text", "text": f"Asset: {source_id}. Frames follow."}]
+        timestamps = {frame.timestamp_ms for frame in frames}
+        for frame in frames:
             label = "Still image" if frame.timestamp_ms is None else f"timestamp_ms={frame.timestamp_ms}"
             content.append({"type": "text", "text": label})
             content.append({"type": "image_url", "image_url": {
@@ -185,12 +230,15 @@ class _VisionAdapter:
             message, calls = self.provider.complete(messages, response_format={"type": "json_object"})
             usage.extend(calls)
             if message is None:
-                return VisionResult((), tuple(usage), "Vision model request failed.")
+                return VisionResult((), tuple(usage), f"Vision model request failed ({calls[-1].status}).")
             try:
                 rows = json.loads(message["content"])["details"]
                 if not isinstance(rows, list) or not rows:
                     raise ValueError("Expected visual details.")
-                return VisionResult(tuple(_visual_detail(row) for row in rows), tuple(usage))
+                details = tuple(_visual_detail(row) for row in rows)
+                if any(detail.timestamp_ms not in timestamps for detail in details):
+                    raise ValueError("Vision timestamps must match the supplied frames.")
+                return VisionResult(details, tuple(usage))
             except (KeyError, TypeError, ValueError):
                 messages.append({"role": "user", "content": "Return the requested nonempty details array with valid timestamps."})
         return VisionResult((), tuple(usage), "Vision model returned invalid observations.")
@@ -214,13 +262,17 @@ def _visual_detail(row):
 
 
 def _configured_model(kind):
-    base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    local = _loopback(urlsplit(base))
-    key = os.environ.get("OPENAI_API_KEY")
+    common_base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    base = os.getenv("OPENAI_VISION_BASE_URL", common_base) if kind == "VLM" else common_base
+    endpoint = urlsplit(base)
+    local = _loopback(endpoint)
+    groq = endpoint.scheme == "https" and endpoint.hostname == _GROQ_HOST
+    key_var = ("GROQ_API_KEY" if groq else "OPENAI_VISION_API_KEY" if base != common_base else "OPENAI_API_KEY")
+    key = os.environ.get(key_var)
     model_var = "OPENAI_MODEL" if kind == "LLM" else "OPENAI_VISION_MODEL"
     model = os.environ.get(model_var)
     if not model or not key and not local:
-        raise ValueError(f"Set OPENAI_API_KEY and {model_var} for a live {kind} run.")
+        raise ValueError(f"Set {key_var} and {model_var} for a live {kind} run.")
     rates = tuple(_rate(f"CAMPAIGN_{kind}_{direction}_USD_PER_MTOK") for direction in ("INPUT", "OUTPUT"))
     provider = _ChatProvider(kind, base, key, model, rates)
     return _LanguageAdapter(provider) if kind == "LLM" else _VisionAdapter(provider)

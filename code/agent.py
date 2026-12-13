@@ -24,6 +24,7 @@ class ToolCall:
 @dataclass(frozen=True)
 class AgentTurn:
     messages: tuple[dict, ...]
+    available_tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,7 @@ class CampaignAgent:
                            "source_ids": sorted(case.loaded), "gaps": evidence.gaps})
         repaired = False
         for _ in range(12):
-            response = self._model.complete(AgentTurn(tuple(messages)))
+            response = self._model.complete(AgentTurn(tuple(messages), case.available_tools()))
             case.usage.extend(response.usage)
             if response.error:
                 return case.run(error=response.error)
@@ -90,7 +91,9 @@ class CampaignAgent:
                 except KeyError as exc:
                     result = {"error": f"Missing required field {exc} for {call.name}."}
                 except (ValueError, TypeError, ArithmeticError) as exc:
-                    result = {"error": str(exc)}
+                    hint = (' Call validate_decision with {"facts": []} if no explicit source quote states special terms.'
+                            if call.name == "validate_decision" else "")
+                    result = {"error": f"{exc}{hint}"}
                 if isinstance(result, CampaignPlan):
                     return case.run(plan=result)
                 messages.append({"role": "tool", "tool_call_id": call.call_id, "content": json_text(result)})
@@ -131,13 +134,24 @@ class _CaseTools:
         self.trace.append({"step": "tool_result", "tool": call.name, "source_ids": sorted(ids), "result": data})
         return data
 
+    def available_tools(self):
+        if "brief" not in self.retrieved:
+            return ("brief",)
+        if "performance" not in self.retrieved:
+            return ("performance",)
+        if self.evidence.comparisons and "comparisons" not in self.retrieved:
+            return ("comparisons",)
+        if self.decision is None:
+            return ("performance", "comparisons", "inspect_creative", "validate_decision")
+        return ("finish", "inspect_creative", "validate_decision")
+
     def run(self, *, plan=None, error=None):
         if error:
             self.trace.append({"step": "error", "detail": error})
         return CaseRun(self.evidence.request, plan, tuple(self.trace), tuple(self.usage),
                        tuple(self.cache_updates.items()), error)
 
-    def brief(self):
+    def brief(self, **_):
         e = self.evidence
         rows = (e.brief, *e.scopes, *e.ad_limits)
         return {"request": e.request, "brief": e.brief, "scopes": e.scopes, "limits": e.ad_limits}, _ids(rows)

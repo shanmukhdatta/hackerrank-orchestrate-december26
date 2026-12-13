@@ -137,3 +137,53 @@ def test_prime_media_persists_one_observation_for_identical_files(dataset, tmp_p
     assert main(args, vision=ScriptedVision()) == 0
     rows = [json.loads(line) for line in (traces / "media-prime.jsonl").read_text().splitlines()]
     assert all(row["cache_hit"] and row["usage"] == [] for row in rows)
+
+
+def test_groq_vision_batches_frames_and_accounts_for_each_call():
+    from creative import Frame, VisionRequest
+    from main import _VisionAdapter
+
+    class GroqProbe:
+        groq = True
+        identity = "fixture/qwen"
+
+        def __init__(self):
+            self.sizes = []
+
+        def complete(self, messages, **options):
+            content = messages[1]["content"]
+            timestamps = [
+                int(part["text"].partition("=")[2])
+                for part in content
+                if part["type"] == "text" and part["text"].startswith("timestamp_ms=")
+            ]
+            self.sizes.append(sum(part["type"] == "image_url" for part in content))
+            return {"content": json.dumps({"details": [
+                {"description": "Visible frame", "timestamp_ms": stamp} for stamp in timestamps
+            ]})}, (ModelUsage("VLM", "fixture", self.identity, 1, 1, Decimal(0)),)
+
+    provider = GroqProbe()
+    frames = tuple(Frame(stamp, b"jpeg") for stamp in range(0, 3500, 500))
+    result = _VisionAdapter(provider).inspect(VisionRequest("fixture.mp4", frames))
+    assert not result.error
+    assert provider.sizes == [3, 3, 1]
+    assert [row.timestamp_ms for row in result.details] == [frame.timestamp_ms for frame in frames]
+    assert len(result.usage) == 3
+
+
+def test_groq_transport_identifies_the_application(monkeypatch):
+    from contextlib import nullcontext
+    from io import BytesIO
+
+    from main import _ChatProvider
+
+    def receive(request, timeout):
+        assert request.get_header("User-agent") == "campaign-orchestrate/1.0"
+        payload = b'{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}'
+        return nullcontext(BytesIO(payload))
+
+    monkeypatch.setattr("main.urlopen", receive)
+    provider = _ChatProvider("LLM", "https://api.groq.com/openai/v1", "dummy", "fixture", (None, None))
+    message, usage = provider.complete([{"role": "user", "content": "fixture"}])
+    assert message["content"] == "ok"
+    assert usage[0].input_tokens == 2 and usage[0].output_tokens == 1
