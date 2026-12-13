@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Optional, Protocol
 
-from creative import CreativeInspector, CreativeObservation, CreativeQuery, ModelUsage, clearance_view, matches_media_reference
+from creative import CreativeInspector, CreativeObservation, CreativeQuery, ModelUsage, clearance_view, matches_media_reference, media_reference_parts
 from evidence import CaseRequest, EvidenceStore
 from metrics import (BookingLine, BoundRule, DecisionFacts, FixedBooking, MetricCalculator,
                      OutcomeSeries, PoolRule, ProposedTestTerms, RouteRule, SharedCap, comparison_payload,
@@ -276,8 +276,12 @@ class _CaseTools:
             if not isinstance(recommendation, dict):
                 raise ValueError("Every creative recommendation must be an object.")
             reference = recommendation.get("reference")
-            matched = isinstance(reference, str) and self._cite_creative_reference(
-                recommendation.get("ad_variant_id"), reference, cite)
+            parts = media_reference_parts(reference) if isinstance(reference, str) else ()
+            matched = bool(parts) and all(
+                self._cite_creative_reference(recommendation.get("ad_variant_id"), part, cite) for part in parts
+            )
+            if len(parts) > 1 and not matched:
+                raise ValueError("Every referenced asset must have a matching creative observation.")
             if "reference" in recommendation and not (
                 matched or
                 recommendation.get("ad_variant_id") in cited or any(

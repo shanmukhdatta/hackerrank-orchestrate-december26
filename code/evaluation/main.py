@@ -17,7 +17,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent import _source_text, json_text, parse_decision_facts
-from creative import clearance_view, matches_media_reference
+from creative import clearance_view, matches_media_reference, media_reference_parts
 from evidence import CaseEvidence, CaseRequest, EvidenceStore
 from main import _ChatProvider, _backend, _codex_provider, _rate, _visual_detail
 from metrics import DecisionFacts, MetricCalculator, active_limits, comparison_payload, comparison_summary
@@ -473,6 +473,9 @@ def _finding_matches_records(comparison, arms):
 
 
 def _media_reference(reference, ad_id, media, evidence, citations):
+    parts = media_reference_parts(reference)
+    if len(parts) > 1:
+        return all(_media_reference(part, ad_id, media, evidence, citations) for part in parts)
     asset_groups = media.items() if ad_id is None else ((ad_id, media.get(ad_id, ())),)
     stamps = [int(minutes) * 60000 + int(seconds) * 1000 + int((fraction or "0").ljust(3, "0"))
               for minutes, seconds, fraction in re.findall(r"\b(\d+):([0-5]\d)(?:\.(\d{1,3}))?", reference)]

@@ -390,7 +390,7 @@ def main(argv=None, *, model=None, vision=None):
     parser.add_argument("--traces-dir", type=Path, default=_SOLUTION / "traces")
     parser.add_argument("--media-cache", type=Path, default=_SOLUTION / "media_cache.json")
     parser.add_argument("--resume", action="store_true", help="Reuse validated matching per-case traces.")
-    parser.add_argument("--checkpoint-baseline", type=Path,
+    parser.add_argument("--checkpoint-baseline", type=Path, action="append", default=[],
                         help="Trust checkpoints from a known compatible copy of the prior source directory.")
     parser.add_argument("--jobs", type=int, default=1, help="Run 1–8 independent cases or assets at once.")
     parser.add_argument("--progress", action="store_true", help="Log timestamped progress without model content.")
@@ -504,10 +504,10 @@ def _run(options, model, vision):
     agent = CampaignAgent(evidence=EvidenceStore(root), metrics=MetricCalculator(),
                           creative=CreativeInspector(root, vision=vision, cache=cache), model=model)
     checkpoints = [_checkpoint_id(root, source, model, vision)] if options.resume else []
-    if options.checkpoint_baseline:
-        if not options.resume or not (options.checkpoint_baseline / "main.py").is_file():
+    for baseline in options.checkpoint_baseline:
+        if not options.resume or not (baseline / "main.py").is_file():
             raise ValueError("--checkpoint-baseline requires --resume and a prior source directory.")
-        checkpoints.append(_checkpoint_id(root, source, model, vision, options.checkpoint_baseline))
+        checkpoints.append(_checkpoint_id(root, source, model, vision, baseline))
     results, pending, errors = {}, [], []
     resumed = 0
     for request in requests:

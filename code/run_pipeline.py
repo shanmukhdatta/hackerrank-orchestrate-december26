@@ -155,13 +155,13 @@ def _partial_reports(dataset, request_path, traces_dir, out):
     return len(completed)
 
 
-def _run(dataset, artifacts, state, jobs, log, report, checkpoint_baseline):
+def _run(dataset, artifacts, state, jobs, log, report, checkpoint_baselines):
     cache, output = state / "media_cache.json", SOLUTION.parent / "output.csv"
     base = [SOLUTION / "main.py", "--dataset-dir", dataset, "--media-cache", cache,
             "--jobs", jobs, "--progress"]
     resume = ["--resume"]
-    if checkpoint_baseline:
-        resume.extend(("--checkpoint-baseline", checkpoint_baseline.resolve()))
+    for baseline in checkpoint_baselines:
+        resume.extend(("--checkpoint-baseline", baseline.resolve()))
     status, details = _generate("media priming", SOLUTION,
         [*base, "--prime-media", "--traces-dir", state / "media-prime-traces"], log)
     if details.get("stop_statuses") or status and not details:
@@ -208,7 +208,7 @@ def main():
     parser.add_argument("--dataset-dir", required=True, type=Path)
     parser.add_argument("--artifacts-dir", required=True, type=Path)
     parser.add_argument("--state-dir", required=True, type=Path)
-    parser.add_argument("--checkpoint-baseline", type=Path,
+    parser.add_argument("--checkpoint-baseline", type=Path, action="append", default=[],
                         help="Reuse checkpoints from a known compatible prior source directory.")
     parser.add_argument("--jobs", type=int, default=6, choices=range(1, 9))
     args = parser.parse_args()

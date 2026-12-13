@@ -188,16 +188,22 @@ def test_new_creative_can_reference_observed_asset_without_clearance(dataset, sa
     inspection = case.dispatch(ToolCall("inspect", "inspect_creative", {"ad_id": "ad_102", "cue": "cup framing"}))
     case.dispatch(ToolCall("validate", "validate_decision", {"facts": []}))
     asset, = inspection["assets"]
+    other = case.dispatch(ToolCall("inspect-two", "inspect_creative", {"ad_id": "ad_101", "cue": "cup framing"}))
+    other_asset, = other["assets"]
+    reference = f"{asset.source_id}; {other_asset.source_id}"
     plan = case.dispatch(ToolCall("finish", "finish", {
         "rationale": "Use the budget supported by revealed settled performance.",
         "evidence_refs": [], "comparisons": [],
         "creative_recommendations": [{"ad_variant_id": None, "element": "Framing",
                                       "proposed_change": "Test one cup against two.",
-                                      "reference": asset.source_id}],
+                                      "reference": reference}],
     }))
     citations = {entry["source_id"] for entry in plan.evidence_refs}
-    assert asset.source_id in citations
+    assert {asset.source_id, other_asset.source_id} <= citations
     media = {"ad_102": [{"source_id": asset.source_id,
                          "details": [{"description": asset.details[0].description, "timestamp_ms": None}]}]}
-    assert _media_reference(asset.source_id, None, media, evidence, citations)
-    assert not _media_reference(asset.source_id, "ad_101", media, evidence, citations)
+    media["ad_101"] = [{"source_id": other_asset.source_id,
+                        "details": [{"description": other_asset.details[0].description, "timestamp_ms": None}]}]
+    assert _media_reference(reference, None, media, evidence, citations)
+    assert not _media_reference(f"{reference}; media/unseen.jpg", None, media, evidence, citations)
+    assert not _media_reference(reference, "ad_101", media, evidence, citations)

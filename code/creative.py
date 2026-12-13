@@ -220,6 +220,11 @@ class CreativeInspector:
             return observation, False, result.usage, (key, observation), key
 
 
+def media_reference_parts(reference):
+    parts = tuple(part.strip() for part in reference.split(";"))
+    return parts if all(part.startswith("media/") for part in parts) else (reference,)
+
+
 def matches_media_reference(reference, source_id, details):
     """Match an observed asset by its cited ID, exact detail, or original timestamp."""
     if not reference or not details:
