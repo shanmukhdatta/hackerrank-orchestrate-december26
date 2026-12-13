@@ -19,6 +19,7 @@ class ToolCall:
     call_id: str
     name: str
     arguments: dict
+    extra_content: Optional[dict] = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ class CampaignAgent:
                 continue
             messages.append({"role": "assistant", "content": None, "tool_calls": [
                 {"id": call.call_id, "type": "function",
+                 **({"extra_content": call.extra_content} if call.extra_content else {}),
                  "function": {"name": call.name, "arguments": json_text(call.arguments)}}
                 for call in response.calls
             ]})

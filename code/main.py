@@ -186,7 +186,8 @@ class _LanguageAdapter:
             return ModelTurn(usage=usage, error=f"Language model request failed ({usage[-1].status}).")
         try:
             calls = tuple(ToolCall(item["id"], item["function"]["name"],
-                                   json.loads(item["function"]["arguments"], parse_float=Decimal))
+                                   json.loads(item["function"]["arguments"], parse_float=Decimal),
+                                   item.get("extra_content"))
                           for item in message.get("tool_calls") or ())
         except (ValueError, KeyError, TypeError):
             return ModelTurn(usage=usage)
