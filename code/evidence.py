@@ -1,4 +1,4 @@
-"""Read-only case evidence from the kickoff dataset."""
+"""Read-only case evidence from the marketing dataset."""
 
 import re
 import sqlite3
