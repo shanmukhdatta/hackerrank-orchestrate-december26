@@ -11,9 +11,13 @@ import re
 import sys
 import tempfile
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
+from datetime import datetime
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from threading import Event
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -23,7 +27,7 @@ from creative import CreativeInspector, CreativeObservation, ModelUsage, VisionR
 from evidence import CaseRequest, EvidenceStore
 from metrics import MetricCalculator
 from prompts import TOOLS, VISION_PROMPT
-from schema import COLUMNS, OutputValidator
+from schema import COLUMNS, CampaignPlan, OutputValidator
 
 _SOLUTION = Path(__file__).resolve().parent
 _GROQ_HOST = "api.groq.com"
@@ -181,6 +185,8 @@ class _LanguageAdapter:
                 options["tool_choice"] = {"type": "function", "function": {"name": turn.available_tools[0]}}
         message, usage = self.provider.complete(turn.messages, **options)
         if message is None:
+            if not usage:
+                return ModelTurn(error="Language model stopped after a subscription limit.")
             if usage[-1].status == "tool_use_failed":
                 return ModelTurn(usage=usage)
             return ModelTurn(usage=usage, error=f"Language model request failed ({usage[-1].status}).")
@@ -199,7 +205,9 @@ class _LanguageAdapter:
 class _VisionAdapter:
     def __init__(self, provider):
         self.provider = provider
-        self.image_limit = _GROQ_IMAGE_LIMIT if provider.groq or getattr(provider, "ollama_native", False) else None
+        self.image_limit = getattr(provider, "image_limit", None)
+        if provider.groq or getattr(provider, "ollama_native", False):
+            self.image_limit = _GROQ_IMAGE_LIMIT
         self.identity = (f"{provider.identity}/batches-{self.image_limit}"
                          if self.image_limit else provider.identity)
 
@@ -231,7 +239,7 @@ class _VisionAdapter:
             message, calls = self.provider.complete(messages, response_format={"type": "json_object"})
             usage.extend(calls)
             if message is None:
-                return VisionResult((), tuple(usage), f"Vision model request failed ({calls[-1].status}).")
+                return VisionResult((), tuple(usage), f"Vision model request failed ({calls[-1].status if calls else 'stopped'}).")
             try:
                 rows = json.loads(message["content"])["details"]
                 if not isinstance(rows, list) or not rows:
@@ -262,7 +270,28 @@ def _visual_detail(row):
     return VisualDetail(desc, text, timestamp, bounds)
 
 
-def _configured_model(kind):
+def _backend():
+    backend = os.getenv("CAMPAIGN_BACKEND", "openai")
+    if backend not in ("codex", "openai"):
+        raise ValueError("CAMPAIGN_BACKEND must be codex or openai.")
+    return backend
+
+
+def _codex_provider(kind, model=None, *, stop=None):
+    from codex_backend import DEFAULT_MODEL, CodexProvider
+
+    base_model = os.getenv("CAMPAIGN_CODEX_MODEL") or DEFAULT_MODEL
+    if kind == "VLM":
+        base_model = os.getenv("CAMPAIGN_CODEX_VISION_MODEL") or base_model
+    return CodexProvider(kind, model or base_model,
+                         timeout=float(os.getenv("CAMPAIGN_CODEX_TIMEOUT", "150")),
+                         attempts=int(os.getenv("CAMPAIGN_CODEX_ATTEMPTS", "3")), stop=stop)
+
+
+def _configured_model(kind, *, stop=None):
+    adapter = _LanguageAdapter if kind == "LLM" else _VisionAdapter
+    if _backend() == "codex":
+        return adapter(_codex_provider(kind, stop=stop))
     common_base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
     base = os.getenv("OPENAI_VISION_BASE_URL", common_base) if kind == "VLM" else common_base
     endpoint = urlsplit(base)
@@ -276,7 +305,7 @@ def _configured_model(kind):
         raise ValueError(f"Set {key_var} and {model_var} for a live {kind} run.")
     rates = tuple(_rate(f"CAMPAIGN_{kind}_{direction}_USD_PER_MTOK") for direction in ("INPUT", "OUTPUT"))
     provider = _ChatProvider(kind, base, key, model, rates)
-    return _LanguageAdapter(provider) if kind == "LLM" else _VisionAdapter(provider)
+    return adapter(provider)
 
 
 def _rate(name):
@@ -350,7 +379,7 @@ def _usage_summary(usage):
 
 def main(argv=None, *, model=None, vision=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Live runs use OPENAI_API_KEY, OPENAI_MODEL, and OPENAI_VISION_MODEL. "
+        "Select CAMPAIGN_BACKEND=codex for ChatGPT sign-in or openai for OpenAI-compatible inference. "
         "FFmpeg on PATH decodes MP4 assets. Supply optional per-model tariffs as "
         "CAMPAIGN_{LLM,VLM}_{INPUT,OUTPUT}_USD_PER_MTOK."
     ))
@@ -360,6 +389,9 @@ def main(argv=None, *, model=None, vision=None):
     parser.add_argument("--case-id", action="append", help="Restrict a development run to these IDs.")
     parser.add_argument("--traces-dir", type=Path, default=_SOLUTION / "traces")
     parser.add_argument("--media-cache", type=Path, default=_SOLUTION / "media_cache.json")
+    parser.add_argument("--resume", action="store_true", help="Reuse validated matching per-case traces.")
+    parser.add_argument("--jobs", type=int, default=1, help="Run 1–8 independent cases or assets at once.")
+    parser.add_argument("--progress", action="store_true", help="Log timestamped progress without model content.")
     parser.add_argument("--prime-media", action="store_true", help="Fill the cache for all media assets and exit.")
     options = parser.parse_args(argv)
     try:
@@ -369,8 +401,67 @@ def main(argv=None, *, model=None, vision=None):
         return 1
 
 
+
+def _progress(enabled, **fields):
+    if enabled:
+        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        print(f"{stamp} {json_text(fields)}", file=sys.stderr, flush=True)
+
+
+def _bounded(work, function, jobs, stop):
+    items = iter(work)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        pending = {pool.submit(function, item) for _, item in zip(range(jobs), items)}
+        while pending:
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for task in finished:
+                yield task.result()
+            if not stop.is_set():
+                pending.update(pool.submit(function, item)
+                               for _, item in zip(finished, items))
+
+
+def _checkpoint_id(root, source, model, vision):
+    identity = hashlib.sha256()
+    for adapter in (model, vision):
+        provider = getattr(adapter, "provider", adapter)
+        key = getattr(adapter, "identity", getattr(provider, "identity", type(adapter).__qualname__))
+        identity.update(str(key).encode() + b"\0")
+    paths = [source, *sorted(root.glob("*.sqlite")),
+             *sorted((root / "campaign_briefs").rglob("*.md")),
+             *sorted(path for path in (root / "media").rglob("*") if path.is_file()),
+             *sorted(_SOLUTION.glob("*.py"))]
+    for path in paths:
+        identity.update(path.name.encode() + b"\0")
+        identity.update(hashlib.sha256(path.read_bytes()).digest())
+    return identity.hexdigest()
+
+
+def _restore(target, request, checkpoint):
+    if checkpoint is None:
+        return None
+    try:
+        trace = json.loads(target.read_bytes(), parse_float=Decimal)
+        if (trace["checkpoint"] != checkpoint or trace["case_id"] != request.case_id or trace["error"]
+                or trace["request"] != json.loads(json_text(request), parse_float=Decimal)
+                or not isinstance(trace["trace"], list) or not trace["trace"]):
+            return None
+        plan = CampaignPlan(**trace["plan"])
+        if plan.case_id != request.case_id:
+            return None
+        if not OutputValidator().validate_csv(_csv([plan]), expected_case_ids={request.case_id}).valid:
+            return None
+        return plan, _line(trace), tuple(ModelUsage(**row) for row in trace["usage"])
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        return None
+
 def _run(options, model, vision):
+    from codex_backend import STOP_STATUSES
+
     root = options.dataset_dir.resolve()
+    stop = Event()
+    if not 1 <= options.jobs <= 8:
+        raise ValueError("--jobs must be between 1 and 8.")
     source = (options.input or root / "marketing_requests.csv").resolve()
     output = options.output.resolve()
     cache_path = options.media_cache.resolve()
@@ -382,7 +473,8 @@ def _run(options, model, vision):
     if source in targets or len(targets) != 3 or any(target.is_relative_to(trace_path) for target in targets):
         raise ValueError("Use distinct input, output, cache, bundle, and per-case trace locations.")
     if options.prime_media:
-        return _prime(root, cache_path, trace_path, vision or _configured_model("VLM"))
+        return _prime(root, cache_path, trace_path, vision or _configured_model("VLM", stop=stop),
+                      options, stop)
     with source.open(encoding="utf-8", newline="") as file:
         requests = tuple(CaseRequest.from_row(row) for row in csv.DictReader(file))
     ids = {request.case_id for request in requests}
@@ -398,64 +490,101 @@ def _run(options, model, vision):
     if model is None or vision is None:
         if model is not None or vision is not None:
             raise ValueError("Inject both model adapters together.")
-        model, vision = _configured_model("LLM"), _configured_model("VLM")
+        model, vision = _configured_model("LLM", stop=stop), _configured_model("VLM", stop=stop)
 
     cache = _read_cache(cache_path)
     agent = CampaignAgent(evidence=EvidenceStore(root), metrics=MetricCalculator(),
                           creative=CreativeInspector(root, vision=vision, cache=cache), model=model)
-    plans, trace_lines, usage, errors = [], [], [], []
+    checkpoint = _checkpoint_id(root, source, model, vision) if options.resume else None
+    results, pending, errors = {}, [], []
+    resumed = 0
     for request in requests:
-        run = agent.run(request)
-        trace = {"case_id": request.case_id, "as_of": request.as_of, "request": request, "trace": run.trace,
-                 "plan": run.plan, "usage": run.usage, "error": run.error}
         target = trace_path / f"{request.case_id}.json"
         if target.resolve() == source or target.resolve().is_relative_to(root):
             raise ValueError("Per-case trace path would overwrite an input.")
-        trace_line = _line(trace)
-        _atomic_write(target, trace_line)
-        trace_lines.append(trace_line)
-        usage.extend(run.usage)
-        if run.cache_updates:
-            cache.update(run.cache_updates)
-            _atomic_write(cache_path, _line(cache))
-        if run.plan is None:
-            errors.append(request.case_id)
+        restored = _restore(target, request, checkpoint)
+        if restored is None:
+            pending.append(request)
         else:
-            plans.append(run.plan)
-    print(json_text({"cases_requested": len(requests), "valid_plans": len(plans), "usage": _usage_summary(usage)}))
-    if errors:
-        raise ValueError(f"No complete CSV produced. Review the traces for failed cases: {', '.join(errors)}.")
+            results[request.case_id] = restored
+            resumed += 1
+    _progress(options.progress, stage="cases_started", requested=len(requests), resumed=resumed,
+              jobs=options.jobs)
+    stop_statuses = set()
+    with closing(_bounded(pending, agent.run, options.jobs, stop)) as runs:
+        for run in runs:
+            request = run.request
+            trace = {"case_id": request.case_id, "as_of": request.as_of, "request": request, "trace": run.trace,
+                     "plan": run.plan, "usage": run.usage, "error": run.error}
+            if checkpoint is not None:
+                trace["checkpoint"] = checkpoint
+            trace_line = _line(trace)
+            _atomic_write(trace_path / f"{request.case_id}.json", trace_line)
+            if run.cache_updates:
+                cache.update(run.cache_updates)
+                _atomic_write(cache_path, _line(cache))
+            stop_statuses.update(call.status for call in run.usage if call.status in STOP_STATUSES)
+            if stop_statuses:
+                stop.set()
+            if run.plan is None:
+                errors.append(request.case_id)
+            results[request.case_id] = run.plan, trace_line, run.usage
+            _progress(options.progress, case_id=request.case_id, valid=run.plan is not None,
+                      completed=len(results), requested=len(requests), statuses=sorted(stop_statuses))
+
+    ordered = [results[request.case_id] for request in requests if request.case_id in results]
+    plans = [plan for plan, _, _ in ordered if plan is not None]
+    usage = [call for _, _, calls in ordered for call in calls]
+    print(json_text({"cases_requested": len(requests), "valid_plans": len(plans), "resumed": resumed,
+                     "not_attempted": len(requests) - len(results), "stop_statuses": sorted(stop_statuses),
+                     "usage": _usage_summary(usage)}))
+    if len(plans) != len(requests):
+        if stop_statuses:
+            print("Run stopped early. Successful checkpoint traces and cached media are retained.", file=sys.stderr)
+        raise ValueError(f"No complete CSV produced. Failed case IDs: {', '.join(errors) or 'none'}; "
+                         f"unattempted cases: {len(requests) - len(results)}.")
     payload = _csv(plans)
     validation = OutputValidator().validate_csv(payload, expected_case_ids={row.case_id for row in requests})
     if not validation.valid:
         raise ValueError(f"Output validation failed: {validation.issues}")
-    _atomic_write(bundle_path, b"".join(trace_lines))
+    _atomic_write(bundle_path, b"".join(line for _, line, _ in ordered))
     _atomic_write(output, payload)
     return 0
 
 
-def _prime(root, cache_path, trace_path, vision):
+def _prime(root, cache_path, trace_path, vision, options, stop):
+    from codex_backend import STOP_STATUSES
+
     cache = _read_cache(cache_path)
     inspector = CreativeInspector(root, vision=vision, cache=cache)
-    usage = []
-    trace = []
-    failures = hits = 0
-    for result in inspector.prime_assets():
-        usage.extend(result.usage)
-        failures += bool(result.error)
-        hits += result.cache_hit
-        trace.append(_line({"source_id": result.source_id, "cache_hit": result.cache_hit,
-                            "error": result.error, "usage": result.usage}))
-        if result.cache_update:
-            key, observation = result.cache_update
-            cache[key] = observation
-            _atomic_write(cache_path, _line(cache))
-        _atomic_write(trace_path / "media-prime.jsonl", b"".join(trace))
-    if not trace:
+    assets = tuple(inspector.asset_ids())
+    if not assets:
         raise ValueError("No JPEG or MP4 assets found in the dataset media directory.")
-    print(json_text({"assets": len(trace), "cache_hits": hits,
-                     "failed_inspections": failures, "usage": _usage_summary(usage)}))
-    return int(failures > 0)
+    usage, trace, stop_statuses = [], [], set()
+    failures = hits = 0
+    _progress(options.progress, stage="media_started", assets=len(assets), jobs=options.jobs)
+    with closing(_bounded(assets, inspector.prime_asset, options.jobs, stop)) as results:
+        for result in results:
+            usage.extend(result.usage)
+            failures += bool(result.error)
+            hits += result.cache_hit
+            trace.append(_line({"source_id": result.source_id, "cache_hit": result.cache_hit,
+                                "error": result.error, "usage": result.usage}))
+            if result.cache_update:
+                key, observation = result.cache_update
+                cache[key] = observation
+                _atomic_write(cache_path, _line(cache))
+            _atomic_write(trace_path / "media-prime.jsonl", b"".join(trace))
+            stop_statuses.update(call.status for call in result.usage if call.status in STOP_STATUSES)
+            if stop_statuses:
+                stop.set()
+            _progress(options.progress, asset=result.source_id, cache_hit=result.cache_hit,
+                      completed=len(trace), requested=len(assets), valid=not result.error,
+                      statuses=sorted(stop_statuses))
+    print(json_text({"assets": len(assets), "inspected": len(trace), "cache_hits": hits,
+                     "failed_inspections": failures, "stop_statuses": sorted(stop_statuses),
+                     "usage": _usage_summary(usage)}))
+    return int(failures > 0 or len(trace) != len(assets))
 
 
 if __name__ == "__main__":

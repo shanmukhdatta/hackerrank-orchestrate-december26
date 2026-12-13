@@ -7,6 +7,7 @@ import subprocess
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from typing import Mapping, Optional, Protocol
 
 from evidence import CaseEvidence
@@ -23,6 +24,8 @@ class ModelUsage:
     output_tokens: Optional[int]
     cost_usd: Optional[Decimal]
     status: str = "ok"
+    cached_input_tokens: Optional[int] = None
+    reasoning_output_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -113,20 +116,24 @@ class CreativeInspector:
         self._cache = cache
         self._observed: dict[str, CreativeObservation] = {}
         self._asset_keys: dict[Path, tuple[tuple[int, int], str]] = {}
+        self._locks = tuple(Lock() for _ in range(32))
+
+    def asset_ids(self):
+        for path in sorted((self._dataset / "media").rglob("*")):
+            if path.is_file() and path.suffix.lower() in (".jpg", ".jpeg", ".mp4"):
+                yield path.relative_to(self._dataset).as_posix()
 
     def prime_assets(self):
-        """Fill the same per-asset cache used by inspect, returning progress for the runner."""
-        for path in sorted((self._dataset / "media").rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in (".jpg", ".jpeg", ".mp4"):
-                continue
-            source_id = path.relative_to(self._dataset).as_posix()
-            try:
-                observation, hit, usage, update, _ = self._observe(source_id)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                yield MediaPrimeResult(source_id, False, (), error=str(exc))
-            else:
-                error = "Vision inspection unavailable." if observation is None else None
-                yield MediaPrimeResult(source_id, hit, usage, update, error)
+        """Fill the same per-asset cache used by inspect."""
+        yield from map(self.prime_asset, self.asset_ids())
+
+    def prime_asset(self, source_id):
+        try:
+            observation, hit, usage, update, _ = self._observe(source_id)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return MediaPrimeResult(source_id, False, (), error=str(exc))
+        error = "Vision inspection unavailable." if observation is None else None
+        return MediaPrimeResult(source_id, hit, usage, update, error)
 
     def inspect(self, evidence: CaseEvidence, query: CreativeQuery) -> CreativeInspection:
         ad = next((ad for ad in evidence.ads if ad.ad_id == query.ad_id), None)
@@ -196,20 +203,21 @@ class CreativeInspector:
             self._asset_keys[path] = (fingerprint, key)
         else:
             key = previous[1]
-        cached = self._observed.get(key) or self._cache.get(key)
-        if cached is not None:
-            return cached, True, (), None, key
-        frames = _frames(path)
-        result = self._vision.inspect(VisionRequest(source_id, frames))
-        if result.error or not result.details:
-            return None, False, result.usage, None, key
-        timestamps = {frame.timestamp_ms for frame in frames}
-        details = tuple(detail for detail in result.details if detail.timestamp_ms in timestamps)
-        if not details:
-            return None, False, result.usage, None, key
-        observation = CreativeObservation(details, result.usage)
-        self._observed[key] = observation
-        return observation, False, result.usage, (key, observation), key
+        with self._locks[hash(key) % len(self._locks)]:
+            cached = self._observed.get(key) or self._cache.get(key)
+            if cached is not None:
+                return cached, True, (), None, key
+            frames = _frames(path)
+            result = self._vision.inspect(VisionRequest(source_id, frames))
+            if result.error or not result.details:
+                return None, False, result.usage, None, key
+            timestamps = {frame.timestamp_ms for frame in frames}
+            details = tuple(detail for detail in result.details if detail.timestamp_ms in timestamps)
+            if not details:
+                return None, False, result.usage, None, key
+            observation = CreativeObservation(details, result.usage)
+            self._observed[key] = observation
+            return observation, False, result.usage, (key, observation), key
 
 
 def clearance_view(evidence, source_id, window, crop):

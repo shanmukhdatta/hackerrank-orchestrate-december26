@@ -19,7 +19,7 @@ if __package__ in (None, ""):
 from agent import _source_text, json_text, parse_decision_facts
 from creative import clearance_view
 from evidence import CaseEvidence, CaseRequest, EvidenceStore
-from main import _ChatProvider, _rate
+from main import _ChatProvider, _backend, _codex_provider, _rate
 from metrics import DecisionFacts, MetricCalculator, active_limits, comparison_payload, comparison_summary
 from schema import CampaignPlan, OutputValidator
 
@@ -566,6 +566,7 @@ def _accumulate_usage(totals, call):
 def _usage_report(cases, index, review_usage=()):
     totals, cached, cold = {}, {}, set()
     valid_traces = 0
+    cached_input = reasoning_output = 0
     for case in cases:
         run = index.get(case.case_id)
         if run is None or not isinstance(run.trace, dict) or not isinstance(run.trace.get("usage"), list):
@@ -582,6 +583,9 @@ def _usage_report(cases, index, review_usage=()):
                     cold.add(key)
         for call in run.trace["usage"]:
             _accumulate_usage(totals, call)
+            if isinstance(call, dict) and call.get("provider") == "Codex CLI (ChatGPT)":
+                cached_input += call.get("cached_input_tokens") or 0
+                reasoning_output += call.get("reasoning_output_tokens") or 0
     columns = [sum(values[i] for values in totals.values()) for i in range(6)]
     count = len(cases)
     scripted = bool(totals) and all(key[1] == "scripted-test" for key in totals)
@@ -594,7 +598,15 @@ def _usage_report(cases, index, review_usage=()):
         complete = count and valid_traces == count
         average_tokens = f"{Decimal(values[1]+values[2]) / count:.4f}" if complete and not values[4] else "unknown"
         average_cost = f"{Decimal(values[3]) / count:.8f}" if complete and not values[5] else "unknown"
-        lines.append("| " + " | ".join(map(str, (*key, *values, average_tokens, average_cost))) + " |")
+        displayed = [*values]
+        if values[0] and values[0] == values[5]:
+            displayed[3] = "unavailable"
+        lines.append("| " + " | ".join(map(str, (*key, *displayed, average_tokens, average_cost))) + " |")
+    if any(key[1] == "Codex CLI (ChatGPT)" for key in totals):
+        lines.extend(("", "Codex used ChatGPT authentication. The CLI reports tokens, "
+                      "and does not provide a USD charge. Unknown costs are excluded from recorded estimates.",
+                      f"Recorded Codex cached input tokens: {cached_input}.",
+                      f"Recorded Codex reasoning output tokens: {reasoning_output}."))
     if count and valid_traces == count and not columns[4]:
         lines.extend(("", f"Average input tokens/request: {Decimal(columns[1]) / count:.4f}.",
                       f"Average output tokens/request: {Decimal(columns[2]) / count:.4f}.",
@@ -618,10 +630,14 @@ def _usage_report(cases, index, review_usage=()):
                       "| Kind | Provider | Model | Calls | Input tokens | Output tokens | Estimated USD | Missing token counts | Missing costs |",
                       "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"))
         for key, values in sorted(preparation.items()):
-            lines.append("| " + " | ".join(map(str, (*key, *values))) + " |")
+            displayed = [*values]
+            if values[0] and values[0] == values[5]:
+                displayed[3] = "unavailable"
+            lines.append("| " + " | ".join(map(str, (*key, *displayed))) + " |")
         combined = [columns[i] + sum(row[i] for row in preparation.values()) for i in range(6)]
+        estimate = "unavailable" if combined[0] and combined[0] == combined[5] else str(combined[3])
         lines.extend(("", f"Total recorded tokens including cached preparation: {combined[1] + combined[2]}.",
-                      f"Total recorded estimated USD including cached preparation: {combined[3]}."))
+                      f"Total recorded estimated USD including cached preparation: {estimate}."))
     if review_usage:
         reviewed = {}
         for call in review_usage:
@@ -631,7 +647,10 @@ def _usage_report(cases, index, review_usage=()):
                       "| Kind | Provider | Model | Calls | Input tokens | Output tokens | Estimated USD | Missing token counts | Missing costs |",
                       "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"))
         for key, values in sorted(reviewed.items()):
-            lines.append("| " + " | ".join(map(str, (*key, *values))) + " |")
+            displayed = [*values]
+            if values[0] and values[0] == values[5]:
+                displayed[3] = "unavailable"
+            lines.append("| " + " | ".join(map(str, (*key, *displayed))) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -665,7 +684,7 @@ def main(argv=None):
     trace_input.add_argument("--traces-dir", type=Path)
     trace_input.add_argument("--traces", type=Path, help="JSONL bundle (defaults to the prediction CSV's sibling bundle).")
     parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--review-model", help="Optional OpenAI-compatible model for qualitative review.")
+    parser.add_argument("--review-model", help="Optional model for qualitative review using the selected backend.")
     parser.add_argument("--case-id", action="append", help="Evaluate only these cases after validating CSV coverage.")
     options = parser.parse_args(argv)
     try:
@@ -729,12 +748,15 @@ def _run(options):
             runs.append(EvaluationRun(identity, plans.get(identity), trace, problems.get(identity, ())))
     reviewer = None
     if options.review_model:
-        base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        key = os.environ.get("OPENAI_API_KEY")
-        prices = tuple(_rate(f"CAMPAIGN_REVIEW_{direction}_USD_PER_MTOK") for direction in ("INPUT", "OUTPUT"))
-        provider = _ChatProvider("Reviewer", base, key, options.review_model, prices)
-        if not provider.local and not key:
-            raise ValueError("Set OPENAI_API_KEY before using a remote review model.")
+        if _backend() == "codex":
+            provider = _codex_provider("Reviewer", options.review_model)
+        else:
+            base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+            key = os.environ.get("OPENAI_API_KEY")
+            prices = tuple(_rate(f"CAMPAIGN_REVIEW_{direction}_USD_PER_MTOK") for direction in ("INPUT", "OUTPUT"))
+            provider = _ChatProvider("Reviewer", base, key, options.review_model, prices)
+            if not provider.local and not key:
+                raise ValueError("Set OPENAI_API_KEY before using a remote review model.")
         reviewer = ModelRubric(provider)
     result = Evaluator(evidence=EvidenceStore(dataset), metrics=MetricCalculator(),
                        reviewer=reviewer, references=references).evaluate(cases, runs)
